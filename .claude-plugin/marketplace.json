@@ -1,0 +1,5 @@
+{
+  "name": "tashkent-mods",
+  "owner": { "name": "aslkhon" },
+  "plugins": [{ "name": "tashkent-skyline", "source": "./", "description": "Tashkent's skyline in pixel art, under the city's real sun and moon." }]
+}
