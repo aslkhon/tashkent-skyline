@@ -1,6 +1,9 @@
 // The Tashkent skyline as pixel art, under the real Tashkent sky. `skyAt` works
 // out where the sun and the moon are; `sceneAt` paints the city in that light.
 
+import { FAIR } from './weather'
+import type { Weather } from '../types'
+
 const LAT = 41.3111
 const LNG = 69.2797
 const RAD = Math.PI / 180
@@ -735,11 +738,35 @@ const disc = (cx: number, cy: number, r: number) => {
   return d
 }
 
-const [RANGE, CITY, MIRROR] = (() => {
+/** Snow on every ledge open to the sky, deeper where it is flat: [thin, thick]. */
+function snowOn(front: Uint8Array, back: Uint8Array) {
+  const out = ['', '']
+  const isEdge = (grid: Uint8Array, at: number) => grid[at] !== 0 && grid[at] !== ID.sg && grid[at - W] === 0 && !(grid === back && front[at])
+  for (const grid of [back, front])
+    for (let y = 1; y < GROUND; y++) {
+      let start = -1
+      for (let x = 0; x <= W; x++) {
+        const isOn = x < W && isEdge(grid, y * W + x)
+        if (isOn && start < 0) start = x
+        if (!isOn && start >= 0) {
+          const w = x - start
+          // Spires and finials stay bare.
+          if (w > 1) out[0] += `M${start} ${y}h${w}v1h-${w}z`
+          if (w > 2) out[1] += `M${start} ${y - 1}h${w}v${w > 4 ? 4 : 3}h-${w}z`
+          start = -1
+        }
+      }
+    }
+  return out
+}
+
+const [RANGE, CITY, MIRROR, SNOWCAPS] = (() => {
   mountains()
   const range = paths(cells, W, H)
   cells = new Uint8Array(W * H)
   farCity()
+  const back = cells
+  cells = new Uint8Array(W * H)
   hazratiImam()
   nestOne()
   tvTower()
@@ -748,6 +775,8 @@ const [RANGE, CITY, MIRROR] = (() => {
   chorsu()
   minorMosque()
   bank()
+  const caps = snowOn(cells, back)
+  cells = cells.map((id, i) => id || back[i]!)
   // The river shows every second row, upside down, blurred to pairs and nudged by the current.
   const deep = H - WATER
   const river = new Uint8Array(W * deep)
@@ -759,7 +788,7 @@ const [RANGE, CITY, MIRROR] = (() => {
       if (at >= 0 && at < W) river[y * W + x] = cells[from + at]!
     }
   }
-  return [range, paths(cells, W, H), paths(river, W, deep)]
+  return [range, paths(cells, W, H), paths(river, W, deep), caps]
 })()
 
 const LAMP_HEADS = LAMPS.map(([x, y]) => `M${x - 1} ${y - 1}h3v2h-3z`).join('')
@@ -808,6 +837,69 @@ const CLOUDS = [
   return [body, belly] as const
 })
 
+// ---- weather ----
+
+// More clouds come in as the sky fills: [shape, height, place along the drift].
+const PUFFS = [[0, 52, 0], [1, 96, 310], [2, 74, 620], [1, 40, 150], [0, 84, 470], [2, 58, 780], [0, 34, 240], [2, 104, 700]] as const
+
+// Overcast: three lumpy sheets, each drawn twice over so it can drift without a seam.
+const DECKS = [58, 36, 14].map(base => {
+  const lumps = Array.from({ length: 15 }, (_, i) => [i * 32 + random() * 20, 10 + random() * 16] as const)
+  const steps: [number, number][] = []
+  for (let x = 0; x < W; x += 2) {
+    let deep = 9
+    for (const [cx, r] of lumps) {
+      const dx = Math.abs(x - cx)
+      const rest = r * r - Math.min(dx, W - dx) ** 2 * 0.6
+      if (rest > 0) deep = Math.max(deep, Math.sqrt(rest))
+    }
+    const y = base + Math.round(deep)
+    if (y !== steps[steps.length - 1]?.[1]) steps.push([x, y])
+  }
+  return 'M0 0' + [0, W].map(shift => steps.map(([x, y]) => `H${x + shift}V${y}`).join('')).join('') + `H${2 * W}V0z`
+})
+
+// Drops and flakes, as places in the picture and one picture's width to its left.
+const FALL = Array.from({ length: 260 }, () => [Math.floor(random() * 2 * W) - W / 2, Math.floor(random() * H)] as const)
+
+/**
+ * A sheet of falling things that moves by (lean, H) and starts over. Each is
+ * drawn a second time, one move earlier, so nothing jumps.
+ */
+function falling(from: number, count: number, lean: number, shape: (x: number, y: number) => string) {
+  let d = ''
+  for (const [x, y] of FALL.slice(from, from + count))
+    for (const [i, j] of [[x, y], [x - lean, y - H]] as const) if (i > -W / 2 && i < W * 1.5) d += shape(i, j)
+  return d
+}
+
+const SPLASHES = [0, 1].map(() => {
+  let d = ''
+  for (let i = 0; i < 34; i++) {
+    const x = Math.floor(random() * W)
+    const y = WATER + 2 + Math.floor(random() * 45)
+    d += `M${x} ${y}h4v1h-4zM${x + 1} ${y - 1}h2v1h-2z`
+  }
+  return d
+})
+
+// Banks of fog, thicker towards the ground: [height, opacity].
+const FOG = ([[96, 0.16], [138, 0.2], [176, 0.24], [208, 0.28]] as const).map(([y, opacity]) => {
+  let d = ''
+  for (let j = 0; j < 4; j++) for (let x = 0; x < 2 * W; x += 60) d += `M${x + ((j * 23 + y) % 40)} ${y - 1 - j * 2}h${44 - j * 11}v2h-${44 - j * 11}z`
+  return [`M0 ${y}H${2 * W}V${GROUND + 10}H0z${d}`, opacity] as const
+})
+// How far each part of the city sinks into fog.
+const DISTANCE: Record<string, number> = { m: 0.96, c: 0.8, n: 0.45, s: 0.35, t: 0.2 }
+// How white each class turns under lying snow.
+const WHITENS: Record<string, number> = { m0: 0.6, m1: 0.4, m2: 0.55, t0: 0.85, t1: 0.4, t2: 0.2, g0: 0.9, g1: 0.35 }
+
+/** A color as it looks without the sun. */
+const dulled = (c: Rgb, amount: number, shade: number): Rgb => {
+  const l = (c[0] * 0.3 + c[1] * 0.59 + c[2] * 0.11) * shade
+  return mix(c, [l * 0.95, l, l * 1.06], amount)
+}
+
 // ---- one moment ----
 
 const CSS = `
@@ -817,12 +909,20 @@ const CSS = `
 .fly{animation:fly 150s steps(560) infinite}
 .f1{animation:fl 1.4s step-end infinite}
 .f2{opacity:0;animation:fl 1.4s step-end infinite reverse}
+.dk0{animation:dk 1400s steps(960) infinite}
+.fall{animation:fall 1s infinite}
+.sp{animation:fl 1.6s step-end infinite}
+.zap{opacity:0;animation:zap 23s linear infinite}
+.back{animation-direction:reverse}
 .bea{animation:bea 4s steps(4) infinite alternate}
 @keyframes tw{from{opacity:.4}to{opacity:1}}
 @keyframes rip{from{transform:translateX(-4px);opacity:.3}to{transform:translateX(4px);opacity:.9}}
 @keyframes cl{from{transform:translateX(-70px)}to{transform:translateX(490px)}}
 @keyframes fly{from{transform:translateX(-40px)}to{transform:translateX(520px)}}
 @keyframes fl{0%{opacity:1}50%{opacity:0}100%{opacity:1}}
+@keyframes fall{to{transform:translate(var(--x),300px)}}
+@keyframes dk{from{transform:translateX(-480px)}to{transform:none}}
+@keyframes zap{0%,96%{opacity:0}97.5%{opacity:1}100%{opacity:0}}
 @keyframes bea{from{opacity:.25}to{opacity:1}}
 `
 
@@ -878,10 +978,19 @@ function bands(y0: number, y1: number, count: number, colorAt: (t: number) => Rg
   return out
 }
 
-export function sceneAt(ms: number): string {
+export function sceneAt(ms: number, weather: Weather = FAIR): string {
+  const { rain, snow, fog, isStorm, cover } = weather
   const sky = skyAt(ms)
-  const [top, mid, low, tint, cloud] = lightAt(sky) as [Rgb, Rgb, Rgb, Rgb, Rgb]
+  // Under thick cloud the light turns grey and the sun, moon and stars go.
+  const falls = Math.max(rain, snow)
+  const grey = falls > 0 || fog > 0 ? 1 : ramp(weather.clouds, 0.5, 0.95)
+  const shade = 1 - grey * 0.1 - rain * 0.15 - (isStorm ? 0.2 : 0)
+  const open = 1 - ramp(grey, 0.2, 0.8)
   const dark = 1 - ramp(sky.altitude, -7, 1)
+  // A night sky keeps its blue and takes some of the city's glow.
+  const [top, mid, low, tint, cloud] = lightAt(sky).map(c =>
+    mix(dulled(c, grey * (0.85 - dark * 0.45), shade), [104, 108, 150], grey * dark * 0.16),
+  ) as [Rgb, Rgb, Rgb, Rgb, Rgb]
   const clock = wrap(ms / 3_600_000 + 5, 24)
   const skyColor = (t: number) => (t < 0.55 ? mix(top, mid, t / 0.55) : mix(mid, low, (t - 0.55) / 0.45))
 
@@ -897,7 +1006,9 @@ export function sceneAt(ms: number): string {
     const [day, haze, flood] = PAINT[name]!
     const base = rgb(day)
     let c: Rgb = [(base[0] * tint[0]) / 255, (base[1] * tint[1]) / 255, (base[2] * tint[2]) / 255]
-    c = mix(c, low, haze)
+    const white = (WHITENS[name] ?? 0) * cover
+    if (white) c = mix(c, tint, white)
+    c = mix(c, low, haze + (1 - haze) * fog * (DISTANCE[name[0]!] ?? 0.15))
     if (flood) c = mix(c, rgb(flood), dark * 0.7)
     css += `.${name}{fill:${hex(c)}}`
   }
@@ -922,12 +1033,11 @@ export function sceneAt(ms: number): string {
   const [moonLit, moonSeas] = moonPaths(moon.elongation, moon.tilt)
   const moonFull = (1 - Math.cos(moon.elongation)) / 2
 
-  const starsOn = 1 - ramp(sky.altitude, -14, -5)
+  const starsOn = (1 - ramp(sky.altitude, -14, -5)) * open
   const isNight = sky.altitude < -4
   const glintX = isNight ? moonX : sunX
-  const glintOn = isNight
-    ? dark * moonFull * 0.6 * ramp(moon.altitude, 0, 4)
-    : ramp(sky.altitude, -1, 2) * (0.35 + near * 0.5)
+  const glintOn =
+    open * (isNight ? dark * moonFull * 0.6 * ramp(moon.altitude, 0, 4) : ramp(sky.altitude, -1, 2) * (0.35 + near * 0.5))
 
   let glint = ''
   if (glintOn > 0.01) {
@@ -938,10 +1048,52 @@ export function sceneAt(ms: number): string {
   }
 
   const belly = hex(mix(cloud, mid, 0.45))
-  const clouds = CLOUDS.map(
-    ([body, under], i) =>
-      `<g class="cl" ${at(900, i * 310)}><g transform="translate(0 ${[52, 96, 74][i]})"><path fill="${hex(cloud)}" d="${body}"/><path fill="${belly}" d="${under}"/></g></g>`,
+  const drift = weather.wind < 0 ? ' back' : ''
+  // Single clouds belong to a fair sky; they go as it closes over.
+  const puffsOn = 1 - ramp(grey, 0.1, 0.6)
+  const clouds = PUFFS.slice(0, puffsOn > 0 ? Math.round(weather.clouds * 10) : 0)
+    .map(([shape, y, place]) => {
+      const [body, under] = CLOUDS[shape]!
+      return `<g class="cl${drift}" ${at(900, place)}><g transform="translate(0 ${y})"><path fill="${hex(cloud)}" d="${body}"/><path fill="${belly}" d="${under}"/></g></g>`
+    })
+    .join('')
+  const decks = DECKS.map(
+    (d, i) => `<path class="dk0${drift}" ${at(1400, i * 500)} fill="${hex(mix(mix(cloud, mid, 0.55), top, 0.25 + i * 0.25))}" d="${d}"/>`,
   ).join('')
+
+  // Drops lean with the wind, a cell or two over their length, and fall along that line.
+  const sheet = (seconds: number, steps: number, lean: number, look: string, d: string) =>
+    `<path class="fall" style="--x:${lean}px;animation-duration:${seconds}s;animation-timing-function:steps(${steps});animation-delay:-${wrap(s, seconds).toFixed(1)}s" ${look} d="${d}"/>`
+  const bend = Math.round(weather.wind * 2)
+  const drop = (long: number) => (x: number, y: number) => `M${x} ${y}h1v${long}h-1zM${x + bend} ${y + long}h1v${long}h-1z`
+  const flake = (size: number) => (x: number, y: number) => `M${x} ${y}h${size}v${size}h-${size}z`
+  const wet = `fill="${hex(mix(low, [225, 238, 255], 0.55))}"`
+  const pale = `fill="${hex(mix(tint, [255, 255, 255], 0.7))}"`
+  const gust = Math.round(weather.wind * 160)
+  let weatherFront = ''
+  if (fog) {
+    const mist = hex(mix(low, [255, 255, 255], 0.12 * (1 - dark)))
+    weatherFront += FOG.map(([d, opacity], i) => `<path class="dk0${drift}" ${at(1400, i * 430)} fill="${mist}" opacity="${opacity}" d="${d}"/>`).join('')
+  }
+  if (rain) {
+    const many = Math.round(40 + rain * 80)
+    weatherFront +=
+      sheet(1.5, 36, (bend * H) / 3, `${wet} opacity=".42"`, falling(0, many, (bend * H) / 3, drop(3))) +
+      sheet(1.1, 27, (bend * H) / 5, `${wet} opacity=".62"`, falling(120, many * 0.7, (bend * H) / 5, drop(5))) +
+      SPLASHES.map((d, i) => `<path class="sp" style="animation-delay:-${i * 0.8}s" ${wet} opacity=".4" d="${d}"/>`).join('')
+  }
+  if (snow) {
+    const many = Math.round(40 + snow * 90)
+    weatherFront +=
+      sheet(26, 300, gust, `${pale} opacity=".65"`, falling(0, many, gust, flake(1))) +
+      sheet(17, 300, gust, `${pale} opacity=".9"`, falling(130, many * 0.6, gust, flake(2)))
+  }
+  const lightning = isStorm
+    ? `<g class="zap" ${at(23)}><path fill="#dfe6ff" opacity=".14" d="M0 0H${W}V${WATER}H0z"/><path fill="#f4f1ff" d="M150 74h3v14h-3zM146 88h5v3h-5zM144 91h3v15h-3zM147 106h7v3h-7zM152 109h3v18h-3zM148 127h5v3h-5zM146 130h2v20h-2zM138 106h7v2h-7zM135 108h3v12h-3z"/></g>`
+    : ''
+  const caps = cover
+    ? `<g fill="${hex(mix(mix(tint, [255, 255, 255], 0.35), low, 0.05 + fog * 0.2))}"><path opacity="${(0.5 + cover * 0.5).toFixed(2)}" d="${SNOWCAPS[0]}"/>${cover > 0.4 ? `<path opacity="${cover.toFixed(2)}" d="${SNOWCAPS[1]}"/>` : ''}</g>`
+    : ''
   // Storks in two poses: wings up, wings down.
   const stork = (x: number, y: number) =>
     `<g transform="translate(${x} ${y})"><path class="f1" ${at(1.4, x)} d="M-4 -3h2v1h1v1h1v1h2v-1h1v-1h1v-1h2v1h-1v1h-1v1h-1v1h-5v-1h-1v-1h-1v-1h-1z"/><path class="f2" ${at(1.4, x)} d="M-3 0h7v1h1v1h-2v-1h-5v1h-2v-1h1z"/></g>`
@@ -950,17 +1102,20 @@ export function sceneAt(ms: number): string {
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid slice" shape-rendering="crispEdges"><style>${css}</style>
 ${bands(0, 240, 20, skyColor)}
 ${starsOn > 0 ? `<g opacity="${starsOn.toFixed(2)}">${STARS.map((d, i) => `<path class="star" ${at(14, i * 5)} fill-opacity="${[0.45, 0.8, 1][i]}" d="${d}"/>`).join('')}</g>` : ''}
-${sunGlow > 0 ? `<g fill="${hex(sunColor)}" opacity="${(sunGlow * (0.1 + near * 0.06)).toFixed(3)}">${[62, 44, 30, 20].map(r => `<path d="${disc(sunX, sunY, Math.round(r * (0.7 + near * 0.5)))}"/>`).join('')}</g>` : ''}
-${sky.altitude > -3 ? `<path fill="${hex(sunColor)}" d="${disc(sunX, sunY, 10 + Math.round(near * 2))}"/><path fill="${hex(mix(sunColor, [255, 255, 255], 0.6))}" d="${disc(sunX, sunY, 8 + Math.round(near * 2))}"/>` : ''}
-${moon.altitude > -4 && moonLit ? `<g class="moon" transform="translate(${moonX} ${moonY})">${dark > 0.3 ? `<g fill="#dfe8ff" opacity="${(dark * moonFull * 0.07).toFixed(3)}">${[34, 24, 16].map(r => `<path d="${disc(0, 0, r)}"/>`).join('')}</g><path fill="${hex(mix(behindMoon, rgb('#aebbe0'), 0.13 * dark))}" d="${disc(0, 0, MOON_R)}"/>` : ''}<path fill="${hex(moonColor)}" d="${moonLit}"/><path fill="${hex(mix(moonColor, rgb('#8d93ad'), 0.35))}" d="${moonSeas}"/></g>` : ''}
-<g opacity="${(0.5 + 0.35 * (1 - dark)).toFixed(2)}">${clouds}</g>
-${sky.altitude > 1 ? `<g class="fly" fill="${hex(mix(tint, rgb('#3b4654'), 0.75))}" ${at(150)}>${stork(0, 118)}${stork(-14, 125)}${stork(-13, 110)}</g>` : ''}
+${sunGlow * open > 0 ? `<g fill="${hex(sunColor)}" opacity="${(open * sunGlow * (0.1 + near * 0.06)).toFixed(3)}">${[62, 44, 30, 20].map(r => `<path d="${disc(sunX, sunY, Math.round(r * (0.7 + near * 0.5)))}"/>`).join('')}</g>` : ''}
+${sky.altitude > -3 && open > 0 ? `<g opacity="${open.toFixed(2)}"><path fill="${hex(sunColor)}" d="${disc(sunX, sunY, 10 + Math.round(near * 2))}"/><path fill="${hex(mix(sunColor, [255, 255, 255], 0.6))}" d="${disc(sunX, sunY, 8 + Math.round(near * 2))}"/></g>` : ''}
+${moon.altitude > -4 && moonLit && open > 0 ? `<g opacity="${open.toFixed(2)}"><g class="moon" transform="translate(${moonX} ${moonY})">${dark > 0.3 ? `<g fill="#dfe8ff" opacity="${(dark * moonFull * 0.07).toFixed(3)}">${[34, 24, 16].map(r => `<path d="${disc(0, 0, r)}"/>`).join('')}</g><path fill="${hex(mix(behindMoon, rgb('#aebbe0'), 0.13 * dark))}" d="${disc(0, 0, MOON_R)}"/>` : ''}<path fill="${hex(moonColor)}" d="${moonLit}"/><path fill="${hex(mix(moonColor, rgb('#8d93ad'), 0.35))}" d="${moonSeas}"/></g></g>` : ''}
+<g opacity="${((0.5 + 0.35 * (1 - dark)) * puffsOn).toFixed(2)}">${clouds}</g>
+${grey > 0 ? `<g opacity="${grey.toFixed(2)}">${decks}</g>` : ''}${lightning}
+${sky.altitude > 1 && !falls && !fog ? `<g class="fly" fill="${hex(mix(tint, rgb('#3b4654'), 0.75))}" ${at(150)}>${stork(0, 118)}${stork(-14, 125)}${stork(-13, 110)}</g>` : ''}
 ${RANGE}
 ${CITY}
+${caps}
 ${dark > 0 ? `<g opacity="${dark.toFixed(2)}"><path class="bea" ${at(8)} fill="#ff5a4a" d="M409 63h3v3h-3z"/><g fill="#ffcf8a" opacity=".16">${LAMP_GLOW.map(d => `<path d="${d}"/>`).join('')}</g><path fill="#fff0c8" d="${LAMP_HEADS}"/></g>` : ''}
 ${bands(WATER, H, 6, t => mix(mix(low, sea, 0.45 + t * 0.5), [0, 0, 0], t * 0.12))}
 <g opacity=".42" transform="translate(0 ${WATER})">${MIRROR}</g>
 ${glint ? `<path fill="${isNight ? '#e8ecff' : hex(sunColor)}" opacity="${glintOn.toFixed(2)}" d="${glint}"/>` : ''}
 ${RIPPLES.map((d, i) => `<path class="rip" ${at(24, i * 11)} fill="${hex(mix(low, [255, 255, 255], 0.25))}" fill-opacity=".35" d="${d}"/>`).join('')}
+${weatherFront}
 </svg>`
 }

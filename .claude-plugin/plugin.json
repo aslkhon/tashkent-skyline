@@ -1,1 +1,1 @@
-{ "name": "tashkent-skyline", "version": "0.2.3", "description": "Tashkent's skyline in pixel art, under the city's real sun and moon.", "types": "./types/index.d.ts" }
+{ "name": "tashkent-skyline", "version": "0.3.0", "description": "Tashkent's skyline in pixel art, under the city's real sun, moon and weather.", "types": "./types/index.d.ts" }

@@ -3,12 +3,20 @@ import type { EngineInterface, Register, ThemeColors, ThemeSetArgs } from 'claud
 
 import { makeColors } from './make-colors.js'
 import { sceneAt, skyAt } from './scene'
+import { readWeather, WEATHER_URL } from './weather'
+import type { Report } from '../types'
 
 const SCENE = 'tashkent-skyline'
 // The sun moves half a degree in this time.
 const REDRAW_MS = 120_000
+// A little under the service's own 15 minutes, as the check runs on redraws.
+const ASK_MS = 14 * 60_000
+const FIRST_ASK_MS = 3_000
+// Offline, the last weather stays this long.
+const KEEP_MS = 3 * 3_600_000
 
 const now = atom({ plugin: 'tashkent-skyline', key: 'now' } as const, null)
+const report = atom({ plugin: 'tashkent-skyline', key: 'report' } as const, null)
 
 // Marble, tile and gilding by day; floodlit turquoise on navy by night.
 const { theme } = makeColors({
@@ -98,7 +106,40 @@ async function paint($: EngineInterface, isDay: boolean) {
   }
 }
 
+/** Takes up the weather this or another session stored last. */
+async function loadWeather($: EngineInterface) {
+  try {
+    const stored = (await $.store.get('report')) as Report | undefined
+    if (stored) await update($, report, () => stored)
+  } catch (error) {
+    // The sky draws without it.
+    $.ui.log(String(error))
+  }
+}
+
+/** Asks for the weather when no session has lately; every session reads the answer from the store. */
+async function askWeather($: EngineInterface) {
+  try {
+    const ms = await $.clock.now()
+    const asked = Number((await $.store.get('askedAt')) ?? 0)
+    if (Math.abs(ms - asked) < ASK_MS) return
+    await $.store.set('askedAt', ms)
+
+    const { ok, text } = await $.http.fetch(WEATHER_URL, { timeoutMs: 20_000 })
+    const weather = ok ? readWeather(text) : undefined
+    if (!weather) return
+    await $.store.set('report', { at: ms, weather })
+    await update($, report, () => ({ at: ms, weather }))
+  } catch (error) {
+    // Offline or refused: the last weather stays, then the plain sky.
+    $.ui.log(String(error))
+  }
+}
+
 export const register: Register = on => {
+  // Only an app that shows the scene asks for the weather, never a terminal.
+  let isShown = false
+
   on('session.start', async ($, e, next) => {
     // After the others, so this theme is the one that stays.
     const result = await next(e)
@@ -107,6 +148,7 @@ export const register: Register = on => {
     const tick = async () => {
       const ms = await $.clock.now()
       const day = skyAt(ms).isDay
+      await loadWeather($)
 
       if (day !== isDay) {
         isDay = day
@@ -117,7 +159,14 @@ export const register: Register = on => {
     }
 
     await tick()
-    $.clock.every(REDRAW_MS, tick)
+    const ask = async () => {
+      if (isShown) await askWeather($)
+    }
+    $.clock.after(FIRST_ASK_MS, ask)
+    $.clock.every(REDRAW_MS, async () => {
+      await tick()
+      await ask()
+    })
 
     return result
   })
@@ -129,9 +178,12 @@ export const register: Register = on => {
       return next(e)
     }
 
+    isShown = true
     const { Svg } = $.ui.resolve(e)
     const ms = (await read($, now)) ?? (await $.clock.now())
+    const last = await read($, report)
+    const weather = last && Math.abs(ms - last.at) < KEEP_MS ? last.weather : undefined
 
-    return <Svg source={sceneAt(ms)} alt="The Tashkent skyline over the water, under the sky of this hour" isInteractive />
+    return <Svg source={sceneAt(ms, weather)} alt="The Tashkent skyline over the water, under the sky and weather of this hour" isInteractive />
   })
 }
